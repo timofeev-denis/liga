@@ -288,14 +288,20 @@ MatchParticipant:
   - result_rank       integer nullable
 ```
 
-### 6.12 Team (создаётся под соревнование)
+### 6.12 Team
 
 ```
-Team:
+TeamIdentity:           // постоянная команда, живёт сквозь сезоны
   - id
   - club_id         nullable
-  - name
+  - sport_id
+  - name, slug
+
+Team:                   // заявка команды на конкретное соревнование
+  - id
+  - team_identity_id → TeamIdentity
   - competition_id
+  - name            nullable  // если задано — переопределяет имя per-competition
 
 TeamMember:
   - team_id
@@ -303,7 +309,10 @@ TeamMember:
   - role            enum: player | captain | coach
 ```
 
-- Один клуб может зарегистрировать несколько команд в одном соревновании
+- `TeamIdentity` — сквозная идентичность команды через все соревнования; используется как `participant_id` в сезонных агрегатах (`TeamStats`, `SeriesStanding`)
+- `Team` — per-competition запись с составом; ссылается на `TeamIdentity`
+- Один клуб может зарегистрировать несколько команд в одном соревновании (несколько `TeamIdentity` с одним `club_id`)
+- Переименование команды — обновление `TeamIdentity.name`; история рейтинга и статистики не рвётся
 
 ### 6.13 Venue и VenueUnit
 
@@ -454,7 +463,7 @@ AthleteStats:
   - competitions_count, wins, draws, losses, goals/points
 
 TeamStats:
-  - club_id, sport_id, season_id nullable
+  - team_identity_id, sport_id, season_id nullable
   - competitions_count, wins, draws, losses, goals_for, goals_against
 ```
 
@@ -475,10 +484,12 @@ Series:
 
 SeriesEntry:
   - series_id, competition_id
+  - category_id     nullable  // если задан — в зачёт серии идут только результаты этой категории (дивизиона)
   - weight          nullable  // коэффициент соревнования в зачёт серии
 
 SeriesStanding:
   - series_id, participant_id
+  - category_id     nullable  // разрез по категории/дивизиону; null — серия без категорийного разделения
   - total_points, competitions_counted
 ```
 
@@ -499,6 +510,23 @@ ClaimRequest:
 ```
 
 - Подтверждение: организатор вручную (v1). Автоматика — v2.
+
+### 9.5 TeamDivisionHistory — принадлежность к дивизиону
+
+```
+TeamDivisionHistory:
+  - id
+  - team_identity_id   → TeamIdentity
+  - sport_id
+  - season_id          nullable
+  - division_key       string   // ключ категории-дивизиона ("PRO", "Semi-PRO", ...)
+  - valid_from, valid_to
+  - reason             text nullable   // причина изменения (вылет, повышение, wild card)
+```
+
+- Источник правды о текущем дивизионе команды для `ParticipationRule` при подаче заявки
+- Изменение записи (повышение/понижение, wild card) — запись в audit log обязательна
+- Виды спорта без дивизионного деления просто не создают записи
 
 ---
 

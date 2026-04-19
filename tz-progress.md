@@ -1,5 +1,5 @@
 # ТЗ: Онлайн-сервис управления спортивными соревнованиями
-> Статус: в разработке | Последнее обновление: 2026-04-12
+> Статус: в разработке | Последнее обновление: 2026-04-19
 
 ---
 
@@ -54,6 +54,8 @@ Structure:
   - type             enum: Federation | League | Region | Division | ...
   - name, slug
   - sport_config     переопределения конфигурации
+  - verified_at      nullable  // null = не верифицирована, публикация заблокирована
+  - verified_by      → User nullable
 ```
 
 - Глубина произвольная, уровни опциональны
@@ -153,33 +155,51 @@ ParticipationRule (экземпляр):
 
 ```
 Competition
-  └── Stage (order, type, config)
-       └── Match
+  └── Category (разряд/категория)
+       └── Stage (order, type, config)
+            └── Match
 ```
 
 Группы внутри группового этапа — атрибут Stage (`Match.group_id: integer`), не отдельный уровень.
 
-### 6.2 Stage
+### 6.2 Category — категории/разряды внутри соревнования
+
+```
+Category:
+  - id
+  - competition_id
+  - name              // "Мужской разряд", "U-18", "Открытый"
+  - scoring_config_id nullable
+```
+
+- Регистрация, standings, SeriesStanding — всё per-category
+- ParticipationRule привязаны к Category
+- Участник при подаче заявки выбирает категорию; система подсвечивает подходящие
+
+### 6.3 Stage
 
 ```
 Stage:
   - id
-  - competition_id
+  - category_id
   - order           integer
   - type            enum: group_stage | elimination | swiss | league
   - config          JSONB
-    // group_stage: { groups_count, advance_per_group, format: round_robin }
-    // elimination: { format: single|double, third_place: boolean, legs: 1|2 }
-    // swiss:       { rounds_count, pairing_rule: standard|accelerated }
+    // group_stage:  { groups_count, advance_per_group, format: round_robin }
+    // elimination:  { format: single|double, third_place: boolean, legs: 1|2,
+    //                 grand_final: "advantage"|"true"|"none" }  // для double
+    // swiss:        { rounds_count, pairing_rule: "standard", bye_points: N }
 ```
 
-### 6.3 Генерация и управление этапами
+### 6.4 Генерация и управление этапами
 
 - Матчи генерируются **автоматически** при настройке этапа
-- Завершение этапа: **гибридное** — система предлагает когда все матчи `finished`, организатор подтверждает
+- Завершение этапа: **гибридное** — система предлагает когда все матчи `completed`, организатор подтверждает
 - Следующий этап генерируется **автоматически** после подтверждения
+- **Откат Stage:** разрешён если следующий Stage существует но не имеет результатов. Если результаты есть — только через super_admin. Audit log запись обязательна.
+- **Отмена Stage:** при отмене организатор решает вручную как засеять участников в следующий Stage
 
-### 6.4 Посев между этапами
+### 6.5 Посев между этапами
 
 ```
 SeededSlot:
@@ -194,19 +214,70 @@ SeededSlot:
 
 - Стандартные шаблоны посева + ручное переопределение перед генерацией
 
-### 6.5 Match
+### 6.6 Wild card в Mixed формате
+
+```
+WildcardSelectionConfig:
+  - stage_id
+  - criteria_order  JSONB  // порядок критериев сравнения участников из разных групп
+```
+
+- Отдельный tiebreaker конфиг независим от standings tiebreaker
+- При равенстве после всех критериев — организатор выбирает вручную с audit log записью
+
+### 6.7 Swiss — детали
+
+```
+SwissPairing:
+  - id, stage_id, round
+  - participant_1_id, participant_2_id
+  - bye_participant_id  nullable
+  - generated_by        enum: system | manual
+  - overridden_by       → User nullable
+```
+
+- Алгоритм: Dutch System
+- Ручное переопределение пар доступно до перевода тура в `in_progress`
+- `pairing_rule: "accelerated"` — v2
+
+### 6.8 Match
 
 ```
 Match:
   - id
   - stage_id
-  - scheduled_at    nullable
-  - status          enum: scheduled | in_progress | finished | cancelled | walkover
-  - group_id        integer nullable
-  - venue_unit_id   nullable → VenueUnit
+  - scheduled_at          nullable
+  - status                enum: scheduled | in_progress | completed | postponed | canceled
+  - cancelation_outcome   enum: walkover | no_result | draw  (nullable, заполняется при canceled)
+  - group_id              integer nullable
+  - venue_unit_id         nullable → VenueUnit
 ```
 
-### 6.6 Участники матча (N участников)
+**Переходы статусов:**
+```
+scheduled → in_progress → completed
+          → postponed   (перенесён, новая дата TBD) → scheduled
+          → canceled    + cancelation_outcome
+```
+
+### 6.9 Перенос расписания
+
+- Массовый сдвиг всех матчей Stage на N дней (одна операция)
+- Точечный перенос отдельных матчей
+- При любом переносе — уведомление участникам затронутых матчей
+- **Импорт расписания:** система генерирует Excel-шаблон с `match_id`; организатор заполняет date/time/venue_unit и загружает обратно; сопоставление по `match_id`; валидация перед импортом, отчёт об ошибках построчно
+
+### 6.10 Расписание — планировщик
+
+- Drag-and-drop визуальный планировщик в v1
+- Автогенерация расписания — v2
+
+```
+MatchSlot:  // для отображения занятости площадок
+  - venue_unit_id, starts_at, ends_at
+```
+
+### 6.11 Участники матча (N участников)
 
 ```
 MatchParticipant:
@@ -217,7 +288,7 @@ MatchParticipant:
   - result_rank       integer nullable
 ```
 
-### 6.7 Team (создаётся под соревнование)
+### 6.12 Team (создаётся под соревнование)
 
 ```
 Team:
@@ -234,7 +305,7 @@ TeamMember:
 
 - Один клуб может зарегистрировать несколько команд в одном соревновании
 
-### 6.8 Venue и VenueUnit
+### 6.13 Venue и VenueUnit
 
 ```
 Venue:
@@ -246,7 +317,7 @@ VenueUnit:
   - capacity nullable
 ```
 
-### 6.9 Счёт
+### 6.14 Счёт и события
 
 ```
 MatchScore:
@@ -254,17 +325,14 @@ MatchScore:
   - total     numeric
   - periods   JSONB   // [{"period":1,"value":2}, ...]
   - extra     JSONB   // буллиты, овертаймы, тай-брейк
+  - version   integer // optimistic lock
 
 MatchEvent:
   - match_id, participant_id, athlete_id nullable
   - event_type_id   → EventTypeDefinition
   - minute nullable, period nullable
   - meta JSONB
-```
 
-### 6.10 EventTypeDefinition (расширяемый справочник)
-
-```
 EventTypeDefinition:
   - id
   - sport_id      nullable   // null = платформенный
@@ -274,47 +342,149 @@ EventTypeDefinition:
   - meta_schema   JSONB nullable
 ```
 
+### 6.15 Live scoring
+
+- Ввод счёта: `judge` и `competition_admin`
+- Optimistic lock по `version` на MatchScore; при конфликте — ошибка "данные изменились, обновите"
+- Офлайн-режим — v2; в v1 показывается предупреждение о потере соединения
+
+### 6.16 WebSocket — real-time трансляция
+
+- **События:** изменение счёта, MatchEvent (гол/фол), смена статуса матча, смена статуса соревнования
+- **Доступ:** публичная трансляция без авторизации
+- **Подписка:** по `match_id` или по `competition_id`
+- **Fallback:** polling каждые 5 секунд (SSE или HTTP)
+
+### 6.17 Протесты результатов
+
+```
+MatchProtest:
+  - id, match_id, submitted_by
+  - reason        text
+  - status        enum: pending | resolved
+  - resolution    text nullable
+  - resolved_by   → User nullable
+  - resolved_at   nullable
+```
+
+- Организатор изменяет результат через обычный edit; пересчёт standings автоматический
+- Протест — флаг для коммуникации, не блокирует систему
+
 ---
 
 ## 7. Форматы соревнований
 
-| Формат | Параметры |
+| Формат | Ключевые параметры |
 |---|---|
 | Round-robin | rounds: 1\|2 (двойной круг в v1), groups_count, advance_per_group |
-| Elimination | format: single\|double, third_place: boolean, legs: 1\|2 |
-| Swiss | rounds_count, pairing_rule: standard\|accelerated; для Team и Athlete |
+| Elimination (single) | third_place: boolean, legs: 1\|2 |
+| Elimination (double) | grand_final: "advantage"\|"true"\|"none" (настраивается в Stage.config) |
+| Swiss | rounds_count, pairing_rule: standard; Dutch System; ручное переопределение пар |
 | Mixed | пайплайн Stage + wild card (лучшие N-е места across групп) в SeededSlot |
 
 ---
 
-## 8. История участия
+## 8. Standings и система очков
 
-### 8.1 Season
+### 8.1 Standings
+
+- Автопересчёт после каждого внесённого результата матча
+- Организатор задаёт порядок tiebreakers из платформенного набора
+- Стандартный набор: `points → goal_diff → goals_for → head_to_head → away_goals`
+
+```
+StandingAdjustment:
+  - competition_id, participant_id, points, reason  // штрафные/бонусные очки
+
+StandingOverride:
+  - competition_id, stage_id, participant_id, position, reason  // ручная позиция
+```
+
+### 8.2 Два режима standings
+
+- **points-based:** очки → позиция (стандартный)
+- **position-based:** позиция (ручная через StandingOverride) → очки по таблице
+
+```
+PositionPointsTable:
+  - competition_id, place, points
+```
+
+### 8.3 Трёхуровневая система scoring
+
+```
+ScoringConfig:
+  - id
+  - scope          enum: match | stage | competition
+  - formula_type   enum: match_outcome | sum | linear | fixed_table
+  - params         JSONB
+```
+
+| Уровень | formula_type | Пример params |
+|---|---|---|
+| Match | `match_outcome` | `{"win": 3, "draw": 1, "loss": 0, "bye_points": 1}` |
+| Stage | `sum` | `{"aggregation": "sum"}` |
+| Competition | `linear` | `{"scale": 200, "base": 5}` → `(1 - place/total) * scale + base` |
+| Competition | `fixed_table` | `{"1": 100, "2": 75, "3": 50}` |
+
+- Свободные выражения в formula — v2
+
+---
+
+## 9. История участия и серии
+
+### 9.1 Season
 
 ```
 Season:
   - id
   - structure_id  → Structure
   - name          // "Сезон 2025/2026"
-  - starts_at, ends_at
+  - starts_at     nullable
+  - ends_at       nullable
 ```
 
-### 8.2 Материализованные агрегаты
+- Лиги/федерации без понятия сезона просто не создают Season
+
+### 9.2 Материализованные агрегаты
 
 ```
 AthleteStats:
-  - athlete_id, sport_id, season_id
+  - athlete_id, sport_id, season_id nullable
   - competitions_count, wins, draws, losses, goals/points
 
 TeamStats:
-  - club_id, sport_id, season_id
+  - club_id, sport_id, season_id nullable
   - competitions_count, wins, draws, losses, goals_for, goals_against
 ```
 
-- Пересчёт при изменении результата матча
+- `season_id = null` → all-time статистика
+- All-time и сезонная — две отдельные записи; оба пересчитываются при изменении результата
 - Рейтинг (ELO/ATP) — v2
 
-### 8.3 Claim механизм
+### 9.3 Series — многоэтапные соревнования
+
+```
+Series:
+  - id
+  - structure_id
+  - season_id       nullable
+  - name
+  - scoring_config_id
+  - count_best_n    nullable  // зачёт лучших N результатов; null = все
+
+SeriesEntry:
+  - series_id, competition_id
+  - weight          nullable  // коэффициент соревнования в зачёт серии
+
+SeriesStanding:
+  - series_id, participant_id
+  - total_points, competitions_counted
+```
+
+- При завершении соревнования: пересчитываются AthleteStats/TeamStats (всегда) + SeriesStanding (если есть SeriesEntry)
+
+### 9.4 Claim механизм
 
 ```
 UnclaimedParticipant:
@@ -332,9 +502,172 @@ ClaimRequest:
 
 ---
 
-## 9. Права доступа (ABAC)
+## 10. Регистрация участников
 
-### 9.1 Роли
+### 10.1 Кто подаёт заявку
+
+- **Командные соревнования:** club_admin подаёт заявку за команду
+- **Индивидуальные:** сам athlete
+- Организатор может добавить участника вручную (bypass заявки)
+- Участник выбирает Category при подаче; система подсвечивает подходящие категории и предупреждает о нарушении ParticipationRule
+
+### 10.2 Модель Registration
+
+```
+Registration:
+  - id
+  - category_id        → Category
+  - participant_type   enum: Team | Athlete
+  - participant_id
+  - status             enum: (см. 10.3)
+  - auto_approve       boolean  // настраивается на Competition
+  - payment_status     nullable
+  - refund_pending     boolean  // при отмене соревнования
+  - submitted_at
+```
+
+### 10.3 Жизненный цикл заявки
+
+```
+submitted
+  → pending_payment      (если взнос > 0)
+      → pending_review   (после "оплачено", если auto_approve=false)
+      → approved         (после "оплачено", если auto_approve=true + валидаторы прошли)
+  → pending_review       (если взнос = 0, auto_approve=false)
+  → approved             (если взнос = 0, auto_approve=true + валидаторы прошли)
+  → rejected             (организатором с причиной / автоматически)
+  → canceled             (инициатором заявки — только до Competition.status=in_progress)
+  → waitlisted           (лимит заполнен, заявка валидна)
+```
+
+- `canceled` — только инициатор (club_admin или athlete)
+- `rejected` — только организатор или система (с причиной)
+- При отмене соревнования: все активные заявки → `rejected` с причиной "Соревнование отменено", `refund_pending = true`
+
+### 10.4 Автоматические валидаторы (chain of responsibility)
+
+Все активны в v1:
+
+| Валидатор | Что проверяет |
+|---|---|
+| ParticipationRule | возраст, пол, рейтинг, членство в федерации |
+| Лимиты | max участников в соревновании, max команд от клуба |
+| Дедлайн | заявка после `registration_end_date` отклоняется |
+| Оплата | подтверждена ли оплата (при взносе > 0) |
+| Уникальность | спортсмен не зарегистрирован в этой категории повторно |
+| Состав | команда не меньше `min_team_size` |
+
+### 10.5 Оплата взносов
+
+- v1: ручное подтверждение организатором ("отметить как оплачено")
+- `payment_deadline` на Competition: при просрочке заявка автоотклоняется
+- Интеграция с платёжным шлюзом — v2
+
+### 10.6 Лист ожидания
+
+```
+Competition:
+  - waitlist_auto_promote  boolean
+```
+
+- `false`: уведомление всем в `waitlisted`, организатор выбирает вручную
+- `true`: первый по времени подачи → `pending_payment` или `approved`
+
+### 10.7 Состав команды
+
+- Заявка подаётся **без состава**, состав заполняется отдельно до `roster_lock_date`
+- Непрерывный статус "не укомплектована" виден организатору
+- Предупреждение при наступлении `roster_lock_date`; жёсткой автоотмены нет
+
+### 10.8 Форма заявки
+
+```
+RegistrationFormField:
+  - id, competition_id
+  - label
+  - field_type   enum: text | select | checkbox | file
+  - required     boolean
+  - options      JSONB nullable
+  - order        integer
+```
+
+Системные поля: согласие с регламентом, bib number.
+
+### 10.9 Номер участника (Bib)
+
+```
+BibConfig:
+  - competition_id
+  - start_number, step
+  - per_group    boolean  // независимая нумерация по группам/категориям
+```
+
+- Автоназначение при подтверждении заявки; ручная корректировка доступна всегда
+
+### 10.10 Документы участника
+
+```
+DocumentType:
+  - id
+  - structure_id   nullable  // null = платформенный; иначе — только для федерации и дочерних
+  - name, description
+  - requires_valid_until  boolean
+
+AthleteDocument:
+  - id, athlete_id, document_type_id
+  - file_key        // ключ в Yandex Object Storage
+  - valid_until     nullable
+  - verified_by     → User nullable
+  - verified_at     nullable
+
+RegistrationDocument:
+  - registration_id, athlete_document_id, required_field_id
+```
+
+- Хранилище: Yandex Object Storage; доступ через presigned URL с TTL
+- Документы привязаны к профилю спортсмена (переиспользуются между соревнованиями)
+- Доступ через ABAC: загрузивший + менеджеры соревнования/лиги/вида спорта
+- Проверка: только вручную организатором в v1
+
+---
+
+## 11. Жизненный цикл соревнования
+
+### 11.1 Статусы Competition
+
+```
+draft → published → registration_open → registration_closed → in_progress → completed
+                                                                           → canceled (из любого)
+```
+
+| Переход | Триггер |
+|---|---|
+| `draft → published` | Вручную организатором (все блокеры сняты) |
+| `published → registration_open` | Автоматически по `registration_start_date` |
+| `registration_open → registration_closed` | Автоматически по `registration_end_date` |
+| `registration_closed → in_progress` | Вручную организатором |
+| `in_progress → completed` | Вручную организатором после последнего этапа |
+| `* → canceled` | Вручную организатором |
+
+### 11.2 Блокеры публикации (все обязательны)
+
+1. Заполнены основные поля (название, вид спорта, даты)
+2. Настроен хотя бы один Stage
+3. Указано место проведения (Venue)
+4. Заполнены ParticipationRule
+5. Указан взнос или явно "бесплатно"
+
+### 11.3 Временные зоны
+
+- `Competition.timezone` — обязательное поле (IANA, например `Asia/Vladivostok`)
+- Все даты хранятся в UTC; отображаются в timezone соревнования
+- `User.locale` — для locale-aware форматирования на стороне пользователя
+
+---
+
+## 12. Права доступа (ABAC)
+
+### 12.1 Роли
 
 | Роль | Область | Ключевые права |
 |---|---|---|
@@ -346,7 +679,7 @@ ClaimRequest:
 | `athlete` | Личный кабинет | Просмотр, регистрация, claim результатов |
 | `viewer` | Публичное | Только чтение |
 
-### 9.2 Модель
+### 12.2 Модель
 
 ```
 UserRole:
@@ -360,7 +693,7 @@ UserRole:
 - `structure_admin` может делегировать права на дочерние узлы
 - Прямые разрешения на пользователя (минуя роль) — v2
 
-### 9.3 Разрешения
+### 12.3 Разрешения
 
 ```
 Competition:  create|read|update|delete|publish_schedule|manage_registrations|advance_stage|manage_results
@@ -372,54 +705,144 @@ Structure:    create|read|update|manage_members
 
 ---
 
-## 10. Регистрация участников
+## 13. Уведомления
 
-- Ручное внесение организатором
-- Самостоятельная регистрация через форму
-- Импорт из CSV/Excel
-- `club_admin` подаёт заявку на участие команды от имени клуба
-- Организатор задаёт требования через `ParticipationRule`
-
-> Детали формы регистрации и валидация — в разработке
-
----
-
-## 11. Уведомления
-
-### 11.1 Каналы
+### 13.1 Каналы
 
 - Email
 - Telegram (per-федерация бот, white-label)
 - Привязка Telegram: deep link `t.me/federationbot?start=TOKEN`
 
-### 11.2 События
+### 13.2 Доставка
+
+```
+NotificationJob:
+  - id, event_type, recipient_id, channel
+  - payload       JSONB
+  - status        enum: pending | sent | failed
+  - attempts      integer
+  - next_retry_at timestamp
+  - created_at
+```
+
+- PostgreSQL-based очередь, один воркер
+- `SELECT WHERE status=pending AND next_retry_at <= now FOR UPDATE SKIP LOCKED`
+- Exponential backoff при неудаче; после N попыток → `failed`
+
+### 13.3 Шаблоны
+
+```
+NotificationTemplate:
+  - id, structure_id, event_type
+  - subject
+  - body_override  nullable  // null = платформенный текст
+```
+
+- Базовый white-label шаблон (логотип, цвета, название федерации)
+- Организатор может переопределить текст per-тип уведомления
+- HTML-вёрстка — платформенная, не кастомизируется в v1
+
+### 13.4 События
 
 | Событие | Кому | Канал |
 |---|---|---|
-| Регистрация команды/участника на соревнование | Организатор | Email |
-| Регистрация подтверждена | Спортсмен / команда | Email |
+| Регистрация команды/участника | Организатор | Email |
+| Регистрация подтверждена | Спортсмен/команда | Email |
 | Расписание опубликовано | Все участники | Email |
-| Матч начинается через N часов | Участники матча | Email + Telegram |
+| Матч через N часов | Участники матча | Email + Telegram |
 | Результат матча внесён | Участники матча | Telegram |
-| Этап завершён, следующий сгенерирован | Все участники | Email |
+| Этап завершён | Все участники | Email |
+| Перенос матча | Участники матча | Email + Telegram |
+| Отмена соревнования | Все участники | Email |
 | ClaimRequest подан | Организатор | Email |
-| ClaimRequest подтверждён/отклонён | Спортсмен | Email |
-
-### 11.3 Настройки
+| ClaimRequest закрыт | Спортсмен | Email |
 
 ```
 NotificationPreference:
-  - user_id
-  - event_type  enum: registration_confirmed | schedule_published | ...
-  - channel     enum: email | telegram
-  - enabled     boolean
+  - user_id, event_type, channel
+  - enabled  boolean
 ```
-
-- Гранулярные настройки в v1
 
 ---
 
-## 12. Нефункциональные требования
+## 14. Публичные страницы и поиск
+
+### 14.1 Каталог соревнований
+
+- Публичный доступ без авторизации
+- Фильтры: вид спорта, гео-регион, дата, статус, тип (командное/индивидуальное)
+- Полнотекстовый поиск: PostgreSQL FTS в v1; Elasticsearch — v2
+- White-label изоляция: на поддомене федерации виден только её каталог
+
+### 14.2 Публичный профиль спортсмена
+
+- **Публично:** имя, фото, клуб(ы), статистика (wins/losses/голы), история выступлений
+- **Скрыто:** email, полная дата рождения (только год — 152-ФЗ), загруженные документы
+- `profile_visibility: public | unlisted` — unlisted не появляется в поиске, но доступен по прямой ссылке
+
+---
+
+## 15. Аналитика, экспорт и импорт
+
+### 15.1 Дашборд организатора (v1)
+
+- Registrations by status, capacity_used, revenue_collected, revenue_pending
+- Считается на лету из существующих данных; внешняя аналитика — v2
+
+### 15.2 Экспорт
+
+- **PDF:** итоговый протокол соревнования, диплом участника
+- **CSV:** список участников с контактами, результаты, standings
+
+### 15.3 Импорт
+
+- **Спортсмены:** CSV → создаёт `UnclaimedParticipant` записи; валидация + отчёт об ошибках построчно
+- **Расписание:** система генерирует Excel-шаблон с `match_id`; организатор заполняет date/time/venue_unit и загружает обратно; сопоставление по `match_id`
+
+---
+
+## 16. Audit Log
+
+```
+AuditableAction:
+  - key          varchar
+  - description
+  - enabled      boolean
+
+AuditLog:
+  - id, actor_id, action  → AuditableAction.key
+  - resource_type, resource_id
+  - old_value    JSONB nullable
+  - new_value    JSONB nullable
+  - created_at
+```
+
+**Критические действия v1:** `match_score_updated`, `registration_status_changed`, `role_granted`, `role_revoked`, `standing_override_set`, `competition_canceled`, `stage_rolled_back`, `wildcard_manual_selection`
+
+- Расширение перечня: новая запись в `AuditableAction` + вызов `AuditService.record(key, ...)` в коде
+
+---
+
+## 17. Super Admin
+
+- **Верификация организаций:** очередь заявок на верификацию Structure, approve/reject с причиной
+- **Справочники:** виды спорта, DocumentType, AuditableAction, ScoringConfig шаблоны
+- **Пользователи:** поиск, просмотр, блокировка, назначение ролей, откат Stage (если результаты уже есть)
+- **Финансовая отчётность** — v3
+
+---
+
+## 18. Онбординг организатора
+
+1. Самостоятельная регистрация
+2. Создание Structure (тип, название, вид спорта)
+3. Верификация super_admin (approve/reject с причиной)
+4. До верификации: доступен `draft`, публикация заблокирована
+5. После верификации: полный доступ к своему поддереву
+
+---
+
+## 19. Нефункциональные требования
 
 | Метрика | Значение |
 |---|---|
@@ -438,16 +861,29 @@ NotificationPreference:
 - Персональные данные: хранение в РФ (152-ФЗ)
 - 2FA: опционально для всех пользователей
 
+**Кэширование:** не добавляем в v1; оптимизируем по данным мониторинга после запуска.
+
 ---
 
-## 13. API
+## 20. API
 
 - REST, URL-версионирование: `/api/v1/`
+- **Пагинация:** offset/limit для большинства эндпоинтов; cursor-based для `MatchEvent` (live данные)
+- **Envelope ответа:** `{"data": [...], "meta": {"total": N, "page": N, "per_page": N}}`
 - Публичный API с ключами — v2
 - GraphQL — v2 при наличии спроса
 
 ---
 
+## 21. i18n
+
+- `User.locale` — локаль пользователя (хранится в профиле)
+- Все строки в коде через i18n-ключи (не хардкод в UI и backend сообщениях)
+- Форматы дат, чисел, валюты — locale-aware
+- Мультиязычный контент (названия соревнований на нескольких языках) — v2
+
+---
+
 ## Открытые темы
 
-- [ ] Регистрация участников — детали формы, валидация через ParticipationRule
+_(все основные темы закрыты в сессии 2026-04-19)_

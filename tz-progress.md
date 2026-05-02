@@ -1,5 +1,5 @@
 # ТЗ: Онлайн-сервис управления спортивными соревнованиями
-> Статус: в разработке | Последнее обновление: 2026-04-19
+> Статус: в разработке | Последнее обновление: 2026-05-02
 
 ---
 
@@ -183,13 +183,19 @@ Stage:
   - id
   - category_id
   - order           integer
-  - type            enum: group_stage | elimination | swiss | league
+  - type            string  // ключ StageProcessor; допустимые значения v1:
+                            // "group_stage" | "elimination" | "swiss" | "league"
   - config          JSONB
     // group_stage:  { groups_count, advance_per_group, format: round_robin }
     // elimination:  { format: single|double, third_place: boolean, legs: 1|2,
     //                 grand_final: "advantage"|"true"|"none" }  // для double
     // swiss:        { rounds_count, pairing_rule: "standard", bye_points: N }
 ```
+
+Каждый тип этапа реализуется как отдельный `StageProcessor` (Strategy pattern)
+с методами: `generateMatches(stage)`, `isComplete(stage)`, `advanceToNext(stage, nextStage)`.
+Новый формат соревнований (v2+) добавляется как новая реализация без изменения
+существующих. Ядро выбирает реализацию по ключу `type`.
 
 ### 6.4 Генерация и управление этапами
 
@@ -284,9 +290,14 @@ MatchParticipant:
   - match_id
   - participant_type  enum: Team | Athlete
   - participant_id
-  - seed              integer nullable
-  - result_rank       integer nullable
+  - seed                   integer nullable
+  - result_rank            integer nullable          // позиция в матче (гонки, единоборства)
+  - result_did_not_finish  boolean default false
+  - result_disqualified    boolean default false
+  - measurement            JSONB nullable            // {value: 9.58, unit: "s"} — тайминги и измерения
 ```
+
+`result_did_not_finish`, `result_disqualified`, `measurement` — не используются в v1 (командные виды спорта); обязательны для видов с измеряемым результатом (v2+). Поля добавлены сейчас чтобы избежать ALTER TABLE на горячей таблице при расширении на индивидуальные виды.
 
 ### 6.12 Team
 
@@ -340,7 +351,9 @@ MatchEvent:
   - match_id, participant_id, athlete_id nullable
   - event_type_id   → EventTypeDefinition
   - minute nullable, period nullable
-  - meta JSONB
+  - meta            JSONB
+  - voided_at       TIMESTAMPTZ nullable  // null = событие действительно
+  - voided_by       → User nullable
 
 EventTypeDefinition:
   - id
@@ -361,8 +374,19 @@ EventTypeDefinition:
 
 - **События:** изменение счёта, MatchEvent (гол/фол), смена статуса матча, смена статуса соревнования
 - **Доступ:** публичная трансляция без авторизации
-- **Подписка:** по `match_id` или по `competition_id`
-- **Fallback:** polling каждые 5 секунд (SSE или HTTP)
+- **Каналы подписки:** `match:{id}` — события одного матча; `competition:{id}` — все события соревнования
+- **Fallback:** polling каждые 5 секунд через `GET /api/v1/matches/{id}/events?after={last_event_id}`
+
+**Архитектура — LiveEventBus**
+
+Весь транспорт real-time событий проходит через интерфейс `LiveEventBus` с методами `publish(channel, event)`, `subscribe(channel, session)`, `unsubscribe(channel, session)`. Доменный код публикует события в шину, не зная о конкретном транспорте.
+
+| Версия | Реализация | Условие применения |
+|---|---|---|
+| v1 | `InMemoryLiveEventBus` | Один инстанс сервера, нет внешних зависимостей |
+| v2 | `RedisLiveEventBus` | Горизонтальное масштабирование; Redis pub/sub |
+
+Переключение v1 → v2: одна строка конфигурации, доменный код не меняется.
 
 ### 6.17 Протесты результатов
 
@@ -378,6 +402,7 @@ MatchProtest:
 
 - Организатор изменяет результат через обычный edit; пересчёт standings автоматический
 - Протест — флаг для коммуникации, не блокирует систему
+- Отменённые события (VAR, судейская ошибка) помечаются `voided_at`, не удаляются. Scoring pipeline учитывает только события с `voided_at IS NULL`. Каждое аннулирование фиксируется в audit log.
 
 ---
 
@@ -425,7 +450,9 @@ PositionPointsTable:
 ScoringConfig:
   - id
   - scope          enum: match | stage | competition
-  - formula_type   enum: match_outcome | sum | linear | fixed_table
+  - formula_type   string  // ключ реализации ScoringFormula; значения v1:
+                           // "match_outcome" | "sum" | "linear" | "fixed_table"
+                           // значения v2+: "place_to_points" | "sum_of_places"
   - params         JSONB
 ```
 
@@ -437,6 +464,12 @@ ScoringConfig:
 | Competition | `fixed_table` | `{"1": 100, "2": 75, "3": 50}` |
 
 - Свободные выражения в formula — v2
+
+Каждый `formula_type` реализуется как отдельный `ScoringFormula` (Strategy pattern). Новый вид спорта с нестандартной формулой добавляется как новая реализация без изменения существующих. Ядро выбирает реализацию по ключу `formula_type`.
+
+Зарезервированные типы для v2+:
+- `place_to_points` — позиция участника → очки по `PositionPointsTable` (гонки, единоборства, гимнастика)
+- `sum_of_places` — сумма позиций за несколько этапов серии (многоэтапные индивидуальные соревнования)
 
 ---
 
@@ -459,7 +492,7 @@ Season:
 
 ```
 AthleteStats:
-  - athlete_id, sport_id, season_id nullable
+  - athlete_id, sport_id, season_id nullable, category_id nullable
   - competitions_count, wins, draws, losses, goals/points
 
 TeamStats:
@@ -468,6 +501,7 @@ TeamStats:
 ```
 
 - `season_id = null` → all-time статистика
+- `category_id = null` — агрегат по всем категориям вида спорта; `category_id != null` — статистика в конкретной категории (U-18, Open, Heavyweight). Спортсмен в нескольких категориях имеет отдельную запись по каждой. Ключ уникальности: `(athlete_id, sport_id, season_id, category_id)`.
 - All-time и сезонная — две отдельные записи; оба пересчитываются при изменении результата
 - Рейтинг (ELO/ATP) — v2
 
@@ -896,10 +930,31 @@ AuditLog:
 ## 20. API
 
 - REST, URL-версионирование: `/api/v1/`
-- **Пагинация:** offset/limit для большинства эндпоинтов; cursor-based для `MatchEvent` (live данные)
+- **Пагинация:** offset/limit для большинства эндпоинтов; cursor-based для `MatchEvent` (live данные); максимум 100 записей на страницу
 - **Envelope ответа:** `{"data": [...], "meta": {"total": N, "page": N, "per_page": N}}`
+- **Формат ошибок:** `{"error": {"code": "VALIDATION_ERROR", "message": "...", "details": [...]}}`
+- **CORS:** разрешены `yoursport.ru`, `*.yoursport.ru`, `localhost` для разработки
+- **Rate limits:** 100 запросов/мин для авторизованных, 20 — для анонимных; заголовки `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`
+- **OpenAPI:** спецификация генерируется из кода (Springdoc / OpenAPI 3), доступна на `/api/docs`
 - Публичный API с ключами — v2
 - GraphQL — v2 при наличии спроса
+
+### 20.1 Идемпотентность
+
+Заголовок `Idempotency-Key: <UUID v4>` обязателен для следующих операций:
+
+| Endpoint | Риск без ключа |
+|---|---|
+| `POST /registrations` | Дубль заявки |
+| `POST /registrations/{id}/confirm-payment` | Двойное подтверждение оплаты |
+| `POST /matches/{id}/score` | Двойной счёт |
+| `POST /matches/{id}/events` | Двойное событие (гол, фол) |
+| `POST /registrations/{id}/status` | Двойная смена статуса |
+
+- Ключ генерируется на стороне клиента (фронтенд), хранится на сервере 24 часа
+- Повторный запрос с тем же ключом: кешированный ответ + заголовок `Idempotency-Replayed: true`
+- Ошибки сервера (5xx) не кешируются — ключ остаётся свободным для повтора
+- Использование ключа на другом endpoint: 422 Unprocessable Entity
 
 ---
 
